@@ -17,19 +17,17 @@ For each command the flow is:
 
 #include <stdio.h>      // perror()
 #include <stdlib.h>     // EXIT_SUCCESS, EXIT_FAILURE, malloc(), free()
-#include <string.h>     // memset(), strcmp(), strlen(), strncmp()
-#include <fcntl.h>      // open(), O_RDONLY
-#include <signal.h>     // signal(), SIGPIPE, SIG_IGN, SIG_DFL
-#include <unistd.h>     // close(), fork(), pipe(), dup2(), read(), _exit()
-#include <sys/wait.h>   // waitpid(), WIFEXITED, WEXITSTATUS
+#include <string.h>     // memset(), strcmp(), strlen()
+#include <signal.h>     // signal(), SIGPIPE, SIG_IGN
+#include <unistd.h>     // close()
 #include <arpa/inet.h>  // socket(), bind(), listen(), accept(), htons(), htonl()
 #include <pthread.h>    // pthread_create(), pthread_detach()
-#include "myshell.h"    // pipeline_t, parse_line(), execute_pipeline(), MAX_LINE
+#include "myshell.h"    // MAX_LINE
 #include "protocol.h"   // send_msg(), recv_msg(), SERVER_PORT, MAX_MSG
-#include "clientlog.h"  // client_t, client_init(), the log_* entries
-
-#define READ_END 0
-#define WRITE_END 1
+#include "clientlog.h"  // client_t, client_init()
+#include "tasklog.h"    // the log lines
+#include "task.h"       // task_t, task_init(), EXIT_REQUESTED
+#include "scheduler.h"  // scheduler_start(), scheduler_submit()
 
 #define RUN_FAILED "Server could not run the command.\n"
 
@@ -41,21 +39,18 @@ to wait somewhere rather than be refused.
 */
 #define BACKLOG 16
 
-// exit code the child uses to say the line was an exit command
-#define EXIT_REQUESTED 42
-
 
 /*
-Everything one connected client needs. The two buffers used to be
-file-scope, which was fine while one client was served at a time. Serving
-clients concurrently would have two sessions reading commands into the same
-msg and output into the same out, so each session carries its own.
+Everything one connected client needs.
+
+The output buffer that used to be here has gone with the code that filled
+it: a command's output is now read by the runner, on the scheduler's thread,
+and never passes through the client's own.
 */
 typedef struct {
-  client_t client;            // who this is, for the log
-  int listen_fd;              // closed again by the command child
-  char msg[MAX_MSG + 1];      // the command just received, terminated
-  char out[MAX_MSG];          // one read of a command's output
+  client_t client;          // who this is, for the log
+  int      listen_fd;       // closed again by the command child
+  char     msg[MAX_MSG + 1];// the command just received, terminated
 } session_t;
 
 
@@ -97,10 +92,15 @@ static int start_listening(void) {
 }
 
 
-// sends an error of the server's own, as a whole response
+/*
+Sends an error of the server's own as a whole response: the text, then the
+empty message, since the client is waiting for that before it prompts again.
+
+Returns 0, or -1 if the client is gone.
+*/
 static int send_error(session_t *s, const char *text) {
-  log_error(&s->client, text, strlen(text));
-  log_blank();
+  tasklog_error(&s->client, text, strlen(text));
+  tasklog_blank();
 
   if (send_msg(s->client.fd, text, strlen(text)) != 0)
     return -1;
@@ -109,156 +109,62 @@ static int send_error(session_t *s, const char *text) {
 
 
 /*
-Runs in the child: points stdout and stderr at their pipes, then parses and
-executes the line the same way myshell does.
+Hands one command to the scheduler and waits for it to be finished with.
+
+Returns 1 to carry on with this client, 0 if the line turned out to be an
+exit, and -1 if the client has gone.
 */
-static void run_child(session_t *s, int listen_fd, int ofd, int efd) {
-  pipeline_t pl;
-  int devnull;
+static int run_through_scheduler(session_t *s) {
+  task_t t;
+  int    result = 1;
 
-  signal(SIGPIPE, SIG_DFL);
+  if (task_init(&t, &s->client, s->msg) != 0)
+    return send_error(s, RUN_FAILED) == 0 ? 1 : -1;
 
-  // other clients' sockets are inherited too and held until the command ends;
-  // closing them would need a list of every session, so they are left
-  close(listen_fd);
-  close(s->client.fd);
-
-  devnull = open("/dev/null", O_RDONLY);
-  if (devnull != -1) {
-    dup2(devnull, STDIN_FILENO);
-    close(devnull);
+  if (scheduler_submit(&t) != 0) {
+    // the queue is full, which only happens with more work outstanding than
+    // there are clients to have asked for it. the session carries on
+    task_destroy(&t);
+    return send_error(s, "Server is too busy, try again.\n") == 0 ? 1 : -1;
   }
-
-  // from here anything the shell code or a command prints goes to the server
-  dup2(ofd, STDOUT_FILENO);
-  dup2(efd, STDERR_FILENO);
-  close(ofd);
-  close(efd);
-
-  report_command_name = 1;
 
   /*
-  parse_line keeps its token text in storage of its own that is shared
-  across the process, so it is safe here only because this is the forked
-  child, with a copy of everything and the only one parsing in it. Parsing
-  a command anywhere but in the child would have to be revisited.
+  From submitting until this returns the task belongs to the scheduler, and
+  nothing here may touch it. Waiting is the whole of this thread's part in
+  running a command: only one task executes at a time, and which one is not
+  this thread's business.
   */
+  sem_wait(&t.done);
 
-  // a parse error has already gone to stderr, which is now the pipe
-  if (parse_line(s->msg, &pl) != 0 || pl.ncmds == 0)
-    _exit(0);
+  /*
+  The task was dropped rather than run, which happens when its client has
+  already gone. There is nobody left to answer.
+  */
+  if (t.state == TASK_CANCELLED)
+    result = -1;
 
-  if (pl.ncmds == 1 && strcmp(pl.cmds[0].argv[0], "exit") == 0)
-    _exit(EXIT_REQUESTED);
+  // the child recognised an exit that the plain comparison could not
+  else if (t.exit_status == EXIT_REQUESTED)
+    result = 0;
 
-  execute_pipeline(&pl);
-  _exit(0);
-}
+  /*
+  The empty message ends the response. The runner sent the output as the
+  task produced it; this is what tells the client there is no more coming,
+  and it is sent from here because the socket belongs to this thread.
+  */
+  else if (send_msg(s->client.fd, "", 0) != 0)
+    result = -1;
 
-
-/*
-Returns 0, or -1 if the client is gone.
-*/
-static int forward_output(session_t *s, int fd, int is_err, int *shown_any) {
-  ssize_t n;
-
-  while ((n = read(fd, s->out, sizeof s->out)) > 0) {
-    if (is_err)
-      log_error(&s->client, s->out, (size_t) n);
-    else
-      log_output_chunk(&s->client, s->out, (size_t) n);
-
-    *shown_any = 1;
-
-    if (send_msg(s->client.fd, s->out, (size_t) n) != 0)
-      return -1;
-  }
-
-  return 0;
-}
-
-
-/*
-Runs one command and sends its output to the client.
-*/
-static int run_command(session_t *s, int listen_fd) {
-  int ofds[2], efds[2];
-  int status = 0;
-  int shown_any = 0;
-  int lost;
-  pid_t pid;
-
-  // on any failure here the client still has to get a response, otherwise it
-  // waits forever.
-  if (pipe(ofds) == -1) {
-    perror("pipe");
-    return send_error(s, RUN_FAILED) == 0 ? 1 : -1;
-  }
-  if (pipe(efds) == -1) {
-    perror("pipe");
-    close(ofds[READ_END]);
-    close(ofds[WRITE_END]);
-    return send_error(s, RUN_FAILED) == 0 ? 1 : -1;
-  }
-
-  pid = fork();
-
-  if (pid == -1) {
-    perror("fork");
-    close(ofds[READ_END]);
-    close(ofds[WRITE_END]);
-    close(efds[READ_END]);
-    close(efds[WRITE_END]);
-    return send_error(s, RUN_FAILED) == 0 ? 1 : -1;
-  }
-  else if (pid == 0) { // the child process
-    close(ofds[READ_END]);
-    close(efds[READ_END]);
-    run_child(s, listen_fd, ofds[WRITE_END], efds[WRITE_END]);
-  }
-
-  // our copies have to go or read below never sees the end of the output
-  close(ofds[WRITE_END]);
-  close(efds[WRITE_END]);
-
-  log_output_begin(&s->client);
-
-  lost = forward_output(s, ofds[READ_END], 0, &shown_any);
-
-  // the output entry is printed before any error entry, so the two appear
-  // in the order the spec's figure shows them
-  log_output_end(&s->client);
-
-  if (lost == 0)
-    lost = forward_output(s, efds[READ_END], 1, &shown_any);
-
-  close(ofds[READ_END]);
-  close(efds[READ_END]);
-
-  waitpid(pid, &status, 0);
-
-  if (lost)
-    return -1;
-
-  // no response for exit, the client is told by the connection closing
-  if (WIFEXITED(status) && WEXITSTATUS(status) == EXIT_REQUESTED)
-    return 0;
-
-  if (!shown_any)
-    log_no_output(&s->client);
-  log_blank();
-
-  // the empty message ends the response
-  return send_msg(s->client.fd, "", 0) == 0 ? 1 : -1;
+  task_destroy(&t);
+  return result;
 }
 
 
 /*
 Serves one client until it leaves, then closes its socket and frees its
-session. Everything it touches comes from the session it is given, so this
-is the whole of one client's work and nothing outside it is involved.
+session.
 */
-static void serve_client(session_t *s, int listen_fd) {
+static void serve_client(session_t *s) {
   size_t len;
 
   while (1) {
@@ -270,10 +176,8 @@ static void serve_client(session_t *s, int listen_fd) {
       break;
 
     // a bad length or a connection cut midway through a message
-    if (r < 0) {
-      log_info(&s->client, "Receive failed. Closing connection.");
+    if (r < 0)
       break;
-    }
 
     // myclient already refuses these, but the parser's buffers are MAX_LINE
     // so the server can't count on the other end being myclient
@@ -283,30 +187,26 @@ static void serve_client(session_t *s, int listen_fd) {
       continue;
     }
 
-    log_received(&s->client, s->msg);
+    tasklog_command(&s->client, s->msg);
 
-    // myclient trims exit before sending, so a plain compare catches the usual
-    // case without forking. "exit now" or "exit" in quotes still reach the
-    // child, which recognises them after parsing
-    if (strcmp(s->msg, "exit") == 0) {
-      log_disconnect_requested(&s->client);
+    // myclient trims exit before sending, so a plain compare catches the
+    // usual case without creating a task at all
+    if (strcmp(s->msg, "exit") == 0)
       break;
-    }
 
-    log_executing(&s->client, s->msg);
-
-    r = run_command(s, listen_fd);
-
-    // the child recognised an exit the plain compare above did not
-    if (r == 0) {
-      log_disconnect_requested(&s->client);
-      break;
-    }
-    if (r < 0)
+    r = run_through_scheduler(s);
+    if (r <= 0)
       break;
   }
 
-  log_client_disconnected(&s->client);
+  /*
+  Anything of this client's that is still queued or running has to go, since
+  there is no longer anywhere to send its output.
+  */
+  scheduler_client_gone(&s->client);
+
+  tasklog_client_disconnected(&s->client);
+  tasklog_blank();
 
   close(s->client.fd);
   free(s);
@@ -317,7 +217,7 @@ static void serve_client(session_t *s, int listen_fd) {
 static void *client_thread(void *arg) {
   session_t *s = arg;
 
-  serve_client(s, s->listen_fd);
+  serve_client(s);
   return NULL;
 }
 
@@ -336,7 +236,16 @@ int main(void) {
   if (listen_fd == -1)
     return EXIT_FAILURE;
 
-  log_server_started();
+  /*
+  Started before any client can connect, so that a task submitted by the
+  very first command has something waiting to run it.
+  */
+  if (scheduler_start(listen_fd) != 0) {
+    close(listen_fd);
+    return EXIT_FAILURE;
+  }
+
+  tasklog_server_started();
 
   while (1) {
     struct sockaddr_in addr;
@@ -345,8 +254,8 @@ int main(void) {
     pthread_t tid;
     int fd;
 
-    // the address is kept this time: the log names every client by where it
-    // connected from, so accept has to be asked for it
+    // the address is kept: the log names every client by its number, which
+    // client_init works out as the connection is accepted
     fd = accept(listen_fd, (struct sockaddr *) &addr, &addrlen);
     if (fd == -1) {
       perror("accept");
@@ -365,14 +274,14 @@ int main(void) {
     client_init(&s->client, fd, &addr);
     s->listen_fd = listen_fd;
 
-    // before the thread starts: after that the thread owns s, may log the first
-    // command ahead of this line, or free s if the client leaves at once.
-    // one thread per client, so the thread takes the client's number
-    log_client_connected(&s->client, s->client.id);
+    // logged before the thread starts: after that the thread owns s, and
+    // may well log the client's first command above this line
+    tasklog_client_connected(&s->client);
 
-    // one thread per client, so a slow command holds up only its own client
+    // one thread per client, so a client waiting for a long task to finish
+    // does not stop the others sending theirs
     if (pthread_create(&tid, NULL, client_thread, s) != 0) {
-      log_info(&s->client, "Could not start a thread. Closing connection.");
+      perror("pthread_create");
       close(fd);
       free(s);
       continue;
@@ -381,5 +290,4 @@ int main(void) {
     // detached: the server never stops, so nothing would ever join it
     pthread_detach(tid);
   }
-
 }
